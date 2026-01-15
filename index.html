@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>信号機AIガイド</title>
+   
+    <!-- PWA用の設定: ホーム画面に追加した際にアプリのように動作します -->
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <link rel="manifest" href="data:application/json;base64,ewogICJuYW1lIjogIuS_oeWPt-apnyBhaSIsCiAgInNob3J0X25hbWUiIjogIuS_oeWPt-apnyIsCiAgInN0YXJ0X3VybCI6ICIuIiwKICAiZGlzcGxheSI6ICJzdGFuZGFsb25lIiwKICAiYmFja2dyb3VuZF9jb2xvciI6ICIjMGYxNzJhIiwKICAidGhlbWV_Y29sb3IiIjogIiMwZjE3MmEiCn0=">
+
+    <!-- 必要なライブラリの読み込み（一度読み込むとブラウザにキャッシュされます） -->
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@latest/dist/tf.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@teachablemachine/image@latest/dist/teachablemachine-image.min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+   
+    <style>
+        /* カメラ映像の表示設定 */
+        #webcam-container canvas {
+            width: 100% !important;
+            height: auto !important;
+            border-radius: 2rem;
+            /* 背面カメラを使用するため反転はさせない設定 */
+        }
+        /* 判定中であることを示すアニメーション */
+        .active-ring {
+            animation: ring-pulse 2s infinite;
+        }
+        @keyframes ring-pulse {
+            0% { box-shadow: 0 0 0 0 rgba(59, 130, 246, 0.5); }
+            70% { box-shadow: 0 0 0 20px rgba(59, 130, 246, 0); }
+            100% { box-shadow: 0 0 0 0 rgba(59, 130, 246, 0); }
+        }
+    </style>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen flex flex-col items-center justify-between p-6 overflow-hidden">
+
+    <!-- ヘッダー部分：接続状態の表示 -->
+    <header class="w-full text-center py-4">
+        <h1 class="text-3xl font-black tracking-tighter text-blue-500 italic">TRAFFIC AI</h1>
+        <div class="flex items-center justify-center gap-2 mt-1">
+            <span id="offline-status" class="text-[10px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-400 font-bold uppercase tracking-widest">接続確認中...</span>
+        </div>
+    </header>
+
+    <main class="w-full max-w-sm flex flex-col gap-6">
+        <!-- カメラ表示エリア -->
+        <div id="webcam-container" class="relative aspect-square bg-slate-900 rounded-[2.5rem] border-4 border-slate-800 flex items-center justify-center overflow-hidden shadow-2xl">
+            <div id="loader" class="flex flex-col items-center gap-3">
+                <div class="w-10 h-10 border-4 border-blue-500 border-t-transparent rounded-full animate-spin"></div>
+                <p class="text-slate-500 font-bold text-sm text-center">AIシステムを<br>準備しています</p>
+            </div>
+        </div>
+
+        <!-- 判定結果表示エリア（視覚的に大きく表示） -->
+        <div id="result-box" class="bg-slate-900 rounded-3xl p-8 border border-slate-800 text-center transition-all duration-300">
+            <div id="label-text" class="text-5xl font-black text-slate-700 tracking-tight">WAITING</div>
+            <div id="confidence-text" class="text-xs text-slate-500 mt-2 font-mono uppercase tracking-widest italic">Accuracy: 0%</div>
+        </div>
+    </main>
+
+    <!-- 操作ボタンエリア -->
+    <footer class="w-full max-w-sm pb-8">
+        <button id="main-button" onclick="init()" class="w-full h-24 bg-blue-600 rounded-3xl text-2xl font-black shadow-[0_10px_40px_rgba(37,99,235,0.4)] active:scale-95 transition-all text-white border-b-8 border-blue-800">
+            判定を開始する
+        </button>
+        <p class="text-center text-slate-600 text-[10px] mt-6 font-bold tracking-widest uppercase">Off-Grid Navigation Mode</p>
+    </footer>
+
+    <script>
+        // あなたのTeachable MachineモデルURL
+        const URL = "https://teachablemachine.withgoogle.com/models/jw2waEdji/";
+        let model, webcam, isRunning = false;
+        let lastSpoken = "";
+        let lastTime = 0;
+
+        // ネットワーク状態を監視して表示を更新
+        function updateOnlineStatus() {
+            const status = document.getElementById('offline-status');
+            if (navigator.onLine) {
+                status.innerText = "Online - モデル同期済み";
+                status.className = "text-[10px] px-2 py-0.5 rounded-full bg-emerald-900/30 text-emerald-500 font-bold uppercase tracking-widest";
+            } else {
+                status.innerText = "Offline - オフライン動作中";
+                status.className = "text-[10px] px-2 py-0.5 rounded-full bg-amber-900/30 text-amber-500 font-bold uppercase tracking-widest";
+            }
+        }
+        window.addEventListener('online', updateOnlineStatus);
+        window.addEventListener('offline', updateOnlineStatus);
+        updateOnlineStatus();
+
+        // 音声読み上げ（ブラウザ内蔵機能を使用するためオフラインでも動作可能）
+        function speak(msg) {
+            const now = Date.now();
+            // 同じ内容を連続で読み上げすぎないためのガード（3.5秒間隔）
+            if (msg === lastSpoken && now - lastTime < 3500) return;
+            if (msg.includes("検知なし")) return;
+
+            window.speechSynthesis.cancel(); // 割り込みで最新の情報を話す
+            const speech = new SpeechSynthesisUtterance(msg);
+            speech.lang = 'ja-JP';
+            speech.rate = 1.2; // 少し速めに読み上げ
+            window.speechSynthesis.speak(speech);
+            lastSpoken = msg;
+            lastTime = now;
+        }
+
+        // アプリの起動処理
+        async function init() {
+            if (isRunning) return;
+            const btn = document.getElementById('main-button');
+            btn.disabled = true;
+            btn.innerText = "AI読込中...";
+
+            try {
+                // モデルの読み込み。一度ネットに繋がった状態で読み込むとブラウザがデータを保持します。
+                model = await tmImage.load(URL + "model.json", URL + "metadata.json");
+               
+                // カメラの設定（スマホの背面カメラを指定）
+                webcam = new tmImage.Webcam(400, 400, false);
+                await webcam.setup({ facingMode: "environment" });
+                await webcam.play();
+
+                document.getElementById('loader').classList.add('hidden');
+                document.getElementById('webcam-container').appendChild(webcam.canvas);
+               
+                isRunning = true;
+                btn.classList.add('hidden');
+                speak("準備ができました。信号にカメラを向けてください。");
+                window.requestAnimationFrame(loop);
+            } catch (e) {
+                console.error(e);
+                alert("カメラの許可が必要です。");
+                btn.disabled = false;
+                btn.innerText = "再試行";
+            }
+        }
+
+        // メインループ
+        async function loop() {
+            if (!isRunning) return;
+            webcam.update();
+            await predict();
+            window.requestAnimationFrame(loop);
+        }
+
+        // AI判定処理
+        async function predict() {
+            const prediction = await model.predict(webcam.canvas);
+            let topClass = { label: "", prob: 0 };
+
+            prediction.forEach(p => {
+                if (p.probability > topClass.prob) {
+                    topClass.prob = p.probability;
+                    topClass.label = p.className;
+                }
+            });
+
+            const labelEl = document.getElementById('label-text');
+            const confEl = document.getElementById('confidence-text');
+            const box = document.getElementById('result-box');
+
+            // 信頼度が80%を超えた場合のみ「確実」とみなして通知
+            if (topClass.prob > 0.8) {
+                // ラベル名から数字などを除去（例：「0 赤」→「赤」）
+                const cleanLabel = topClass.label.replace(/[0-9]/g, '').trim();
+                labelEl.innerText = cleanLabel;
+                confEl.innerText = `Accuracy: ${Math.round(topClass.prob * 100)}%`;
+               
+                applyTheme(cleanLabel, box, labelEl);
+                speak(cleanLabel);
+            } else {
+                // 信頼度が低い場合は「スキャン中」の状態にする
+                labelEl.innerText = "SCANNING";
+                labelEl.className = "text-5xl font-black text-slate-700 tracking-tight";
+                box.className = "bg-slate-900 rounded-3xl p-8 border border-slate-800 text-center transition-all duration-300";
+                confEl.innerText = "Accuracy: Low";
+            }
+        }
+
+        // 結果に応じた画面色の変更
+        function applyTheme(label, box, text) {
+            if (label.includes("赤")) {
+                box.className = "bg-red-950/40 rounded-3xl p-8 border-2 border-red-500 text-center active-ring";
+                text.className = "text-5xl font-black text-red-500 tracking-tight shadow-red-500/50";
+            } else if (label.includes("青") || label.includes("緑")) {
+                box.className = "bg-emerald-950/40 rounded-3xl p-8 border-2 border-emerald-500 text-center active-ring";
+                text.className = "text-5xl font-black text-emerald-500 tracking-tight shadow-emerald-500/50";
+            } else if (label.includes("黄")) {
+                box.className = "bg-amber-950/40 rounded-3xl p-8 border-2 border-amber-500 text-center active-ring";
+                text.className = "text-5xl font-black text-amber-500 tracking-tight shadow-amber-500/50";
+            } else {
+                box.className = "bg-slate-800 rounded-3xl p-8 border border-slate-700 text-center";
+                text.className = "text-5xl font-black text-slate-400 tracking-tight";
+            }
+        }
+    </script>
+</body>
+</html>
+
